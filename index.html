@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>TreadControl Pro</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;margin:0;padding:0}
+body{background:#0d0d0d;color:#fff;font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:430px;margin:0 auto;min-height:100vh;display:flex;flex-direction:column}
+input{outline:none}
+button{outline:none;font-family:inherit}
+</style>
+</head>
+<body>
+<div id="header" style="padding:52px 20px 10px;border-bottom:1px solid #1a1a1a;display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
+  <div>
+    <div style="color:#fff;font-weight:800;font-size:20px">🏃 TreadControl Pro</div>
+    <div id="wname" style="color:#444;font-size:11px;margin-top:1px">My Workout</div>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px">
+    <div id="livestatus" style="display:none;background:#FF6B35;border-radius:8px;padding:3px 10px;color:#fff;font-size:11px;font-weight:700">● LIVE</div>
+    <div id="qzind" style="font-size:10px;font-weight:700;color:#f87171">⬤ OFFLINE</div>
+  </div>
+</div>
+<div id="content" style="flex:1;overflow-y:auto;padding:14px 16px 90px"></div>
+<div id="tabbar" style="position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:430px;background:rgba(10,10,10,0.97);border-top:1px solid #1a1a1a;display:flex;padding:8px 0 20px;z-index:50"></div>
+
+<script>
+var tab='build',segs=[],wName='My Workout',saved=[],editIdx=null,editSeg=null;
+var qzIP='192.168.1.100',qzPort='3000',qzStatus='offline',ws=null;
+var running=false,paused=false,segIdx=0,segElapsed=0,totalElapsed=0,totalDist=0,liveSpeed=0,liveIncline=0,timer=null;
+
+function pad(n){return String(n).padStart(2,'0')}
+function fmt(s){return pad(Math.floor(s/60))+':'+pad(s%60)}
+function s2p(s){return s>0?60/s:0}
+function p2s(p){return p>0?60/p:0}
+function fp(p){if(!p||p>60)return'--:--';var m=Math.floor(p),s=Math.round((p-m)*60);return m+':'+pad(s)}
+function dur(seg){
+  if(!seg)return 1;
+  if(seg.durType==='time')return seg.durMin*60+seg.durSec;
+  var d=seg.distKm*1000+seg.distM;
+  return seg.speed>0?Math.round(d/(seg.speed/3.6)):1;
+}
+function sendQZ(speed,incline){
+  if(ws&&ws.readyState===1)ws.send(JSON.stringify({speed:Math.round(speed*100),incline:Math.round(incline*100)}));
+}
+function updateQZIndicator(){
+  var el=document.getElementById('qzind');
+  if(!el)return;
+  if(qzStatus==='online'){el.style.color='#4ade80';el.textContent='⬤ ONLINE';}
+  else if(qzStatus==='connecting'){el.style.color='#facc15';el.textContent='⬤ CONNECTING';}
+  else{el.style.color='#f87171';el.textContent='⬤ OFFLINE';}
+}
+
+var TMPL=[
+  {name:'🔥 HIIT Sprint',segs:[
+    {name:'Warm-up',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:6,incline:0},
+    {name:'Sprint',durType:'time',durMin:1,durSec:0,distKm:0,distM:0,speed:14,incline:0},
+    {name:'Recovery',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:6,incline:0},
+    {name:'Sprint',durType:'time',durMin:1,durSec:0,distKm:0,distM:0,speed:14,incline:0},
+    {name:'Recovery',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:6,incline:0},
+    {name:'Cool-down',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:5,incline:0}
+  ]},
+  {name:'⛰️ Hill Climber',segs:[
+    {name:'Warm-up',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:7,incline:0},
+    {name:'Hill 1',durType:'time',durMin:3,durSec:0,distKm:0,distM:0,speed:7,incline:4},
+    {name:'Recovery',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:7,incline:1},
+    {name:'Hill 2',durType:'time',durMin:3,durSec:0,distKm:0,distM:0,speed:7,incline:8},
+    {name:'Recovery',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:7,incline:1},
+    {name:'Hill 3',durType:'time',durMin:3,durSec:0,distKm:0,distM:0,speed:7,incline:12},
+    {name:'Cool-down',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:5,incline:0}
+  ]},
+  {name:'🏅 Endurance',segs:[
+    {name:'Warm-up',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:6,incline:0},
+    {name:'Steady Run',durType:'time',durMin:25,durSec:0,distKm:0,distM:0,speed:9,incline:1},
+    {name:'Cool-down',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:5,incline:0}
+  ]},
+  {name:'🔺 Pyramid',segs:[
+    {name:'Warm-up',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:6,incline:0},
+    {name:'Level 1',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:8,incline:0},
+    {name:'Level 2',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:10,incline:0},
+    {name:'Level 3',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:12,incline:0},
+    {name:'Level 2',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:10,incline:0},
+    {name:'Level 1',durType:'time',durMin:2,durSec:0,distKm:0,distM:0,speed:8,incline:0},
+    {name:'Cool-down',durType:'time',durMin:5,durSec:0,distKm:0,distM:0,speed:5,incline:0}
+  ]}
+];
+
+try{saved=JSON.parse(localStorage.getItem('tc')||'[]')}catch(e){}
+segs=TMPL[0].segs.map(function(s){return Object.assign({},s,{id:Math.random()})});
+
+var TABS=[['build','🏗','Build'],['run','▶','Run'],['saved','📋','Saved'],['setup','⚙️','Setup']];
+
+function renderTabs(){
+  var tb=document.getElementById('tabbar');tb.innerHTML='';
+  TABS.forEach(function(t){
+    var b=document.createElement('button');
+    b.style.cssText='flex:1;background:none;border:none;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:2px;padding:3px 0';
+    b.innerHTML='<span style="font-size:20px">'+t[1]+'</span><span style="font-size:9px;font-weight:700;color:'+(tab===t[0]?'#FF6B35':'#444')+'">'+t[2]+'</span>';
+    b.onclick=function(){tab=t[0];render()};
+    tb.appendChild(b);
+  });
+}
+
+function totalSec(){return segs.reduce(function(a,s){return a+dur(s)},0)}
+
+function render(){
+  renderTabs();
+  var c=document.getElementById('content');c.innerHTML='';
+  document.getElementById('wname').textContent=wName+' · '+fmt(totalSec());
+  document.getElementById('livestatus').style.display=running?'block':'none';
+  updateQZIndicator();
+  if(tab==='build')renderBuild(c);
+  else if(tab==='run')renderRun(c);
+  else if(tab==='saved')renderSaved(c);
+  else if(tab==='setup')renderSetup(c);
+}
+
+function card(extra){
+  var d=document.createElement('div');
+  d.style.cssText='background:#1c1c1e;border-radius:14px;padding:12px 14px;margin-bottom:10px;'+(extra||'');
+  return d;
+}
+function btn(label,onclick,css){
+  var b=document.createElement('button');
+  b.innerHTML=label;b.style.cssText='border:none;cursor:pointer;font-weight:700;font-family:inherit;'+css;
+  b.onclick=onclick;return b;
+}
+
+function renderBuild(c){
+  // Templates row
+  var tr=document.createElement('div');
+  tr.style.cssText='display:flex;gap:6px;margin-bottom:12px;overflow-x:auto;padding-bottom:4px';
+  TMPL.forEach(function(t){
+    var b=document.createElement('button');b.textContent=t.name;
+    b.style.cssText='white-space:nowrap;padding:6px 12px;background:#1c1c1e;border:1px solid #2c2c2e;border-radius:20px;color:#aaa;font-size:11px;cursor:pointer;font-weight:600;flex-shrink:0;font-family:inherit';
+    b.onclick=function(){segs=t.segs.map(function(s){return Object.assign({},s,{id:Math.random()})});render()};
+    tr.appendChild(b);
+  });
+  c.appendChild(tr);
+
+  // Segments
+  segs.forEach(function(seg,i){
+    var d=card('display:flex;align-items:center;gap:8px');
+    var bar=document.createElement('div');
+    bar.style.cssText='width:3px;border-radius:3px;align-self:stretch;background:'+(i===segIdx&&running?'#FF6B35':'#2c2c2e');
+    d.appendChild(bar);
+    var info=document.createElement('div');info.style.cssText='flex:1;min-width:0';
+    info.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><span style="color:#fff;font-weight:700;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+seg.name+'</span><span style="color:#FF6B35;font-weight:700;font-size:12px;flex-shrink:0;margin-left:6px">'+seg.speed+' km/h</span></div><div style="color:#555;font-size:11px;margin-top:2px">'+(seg.durType==='time'?fmt(seg.durMin*60+seg.durSec):seg.distKm+'km '+seg.distM+'m')+' · '+seg.incline+'% ⛰</div>';
+    d.appendChild(info);
+    var btns=document.createElement('div');btns.style.cssText='display:flex;gap:4px';
+    [
+      ['↑',function(){if(i>0){var t=segs[i];segs[i]=segs[i-1];segs[i-1]=t;render()}},i===0,'#aaa'],
+      ['↓',function(){if(i<segs.length-1){var t=segs[i];segs[i]=segs[i+1];segs[i+1]=t;render()}},i===segs.length-1,'#aaa'],
+      ['✏️',function(){openEdit(i)},false,'#aaa'],
+      ['✕',function(){segs.splice(i,1);render()},false,'#f87171']
+    ].forEach(function(x){
+      var b=document.createElement('button');b.textContent=x[0];b.disabled=x[2];
+      b.style.cssText='background:#2c2c2e;border:none;border-radius:7px;color:'+(x[2]?'#333':x[3])+';width:26px;height:26px;cursor:'+(x[2]?'default':'pointer')+';font-size:12px;padding:0;font-family:inherit';
+      b.onclick=x[1];btns.appendChild(b);
+    });
+    d.appendChild(btns);c.appendChild(d);
+  });
+
+  c.appendChild(btn('+ Add Segment',function(){
+    segs.push({name:'New Segment',durType:'time',durMin:5,durSec:0,distKm:1,distM:0,speed:8,incline:0,id:Math.random()});render();
+  },'width:100%;padding:11px;background:#1c1c1e;border:2px dashed #2c2c2e;border-radius:14px;color:#FF6B35;font-size:13px;margin-top:4px;margin-bottom:12px'));
+
+  // Summary
+  var sum=card('display:flex;justify-content:space-between;align-items:center');
+  sum.innerHTML='<span style="color:#555;font-size:12px">Total time</span><span style="color:#fff;font-weight:700;font-size:13px">'+fmt(totalSec())+'</span>';
+  c.appendChild(sum);
+
+  // Name + save row
+  var row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-bottom:10px';
+  var inp=document.createElement('input');
+  inp.value=wName;inp.placeholder='Workout name';
+  inp.style.cssText='flex:1;background:#1c1c1e;border:1px solid #2c2c2e;border-radius:12px;padding:10px 12px;color:#fff;font-size:13px';
+  inp.oninput=function(){wName=this.value};row.appendChild(inp);
+  row.appendChild(btn('💾',function(){
+    saved.push({name:wName,segs:JSON.parse(JSON.stringify(segs)),id:Date.now()});
+    try{localStorage.setItem('tc',JSON.stringify(saved))}catch(e){}
+    render();
+  },'padding:10px 16px;background:#1c1c1e;border:1px solid #2c2c2e;border-radius:12px;color:#fff;font-size:16px'));
+  c.appendChild(row);
+  c.appendChild(btn('▶ Start Workout',startWorkout,'width:100%;padding:14px;background:linear-gradient(135deg,#FF6B35,#ff9a00);border-radius:14px;color:#fff;font-size:16px'));
+}
+
+function startWorkout(){
+  if(!segs.length)return;
+  segIdx=0;segElapsed=0;totalElapsed=0;totalDist=0;
+  liveSpeed=segs[0].speed;liveIncline=segs[0].incline;
+  sendQZ(liveSpeed,liveIncline);
+  running=true;paused=false;tab='run';
+  startTimer();render();
+}
+
+function startTimer(){
+  clearInterval(timer);
+  timer=setInterval(function(){
+    if(!running||paused)return;
+    segElapsed++;totalElapsed++;
+    totalDist=+(totalDist+liveSpeed/3600).toFixed(4);
+    var d=dur(segs[segIdx]);
+    if(segElapsed>=d){
+      if(segIdx+1<segs.length){
+        segIdx++;segElapsed=0;
+        liveSpeed=segs[segIdx].speed;liveIncline=segs[segIdx].incline;
+        sendQZ(liveSpeed,liveIncline);
+      } else {
+        running=false;paused=false;clearInterval(timer);sendQZ(0,0);
+      }
+    }
+    if(tab==='run'){
+      var c=document.getElementById('content');
+      if(c)renderRun(c);
+    }
+    document.getElementById('livestatus').style.display=running?'block':'none';
+  },1000);
+}
+
+function renderRun(c){
+  c.innerHTML='';
+  var R=70,circ=2*Math.PI*R;
+  var curSeg=segs[segIdx];
+  var d=dur(curSeg);
+  var prog=running&&d>0?Math.min(segElapsed/d,1):0;
+  var rem=running&&curSeg?Math.max(0,d-segElapsed):0;
+
+  // Ring
+  var wrap=document.createElement('div');wrap.style.cssText='display:flex;justify-content:center;margin-bottom:14px';
+  var rel=document.createElement('div');rel.style.cssText='position:relative;width:180px;height:180px';
+  var svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('width',180);svg.setAttribute('height',180);svg.style.transform='rotate(-90deg)';
+  function circ_el(stroke,sw,dash,offset){
+    var el=document.createElementNS('http://www.w3.org/2000/svg','circle');
+    el.setAttribute('cx',90);el.setAttribute('cy',90);el.setAttribute('r',R);
+    el.setAttribute('fill','none');el.setAttribute('stroke',stroke);el.setAttribute('stroke-width',sw);
+    if(dash){el.setAttribute('stroke-dasharray',dash);el.setAttribute('stroke-dashoffset',offset);el.setAttribute('stroke-linecap','round');}
+    return el;
+  }
+  svg.appendChild(circ_el('#1c1c1e',10,null,null));
+  svg.appendChild(circ_el('#FF6B35',10,circ,circ*(1-prog)));
+  var inner=document.createElement('div');
+  inner.style.cssText='position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center';
+  inner.innerHTML='<div style="color:#555;font-size:9px;letter-spacing:2px;text-transform:uppercase;margin-bottom:2px">'+(curSeg?curSeg.name:'Done')+'</div><div style="color:#fff;font-size:40px;font-weight:800;letter-spacing:-2px;line-height:1">'+fmt(rem)+'</div><div style="color:#FF6B35;font-size:10px;font-weight:700;margin-top:4px">'+(segIdx+1)+' / '+segs.length+'</div>';
+  rel.appendChild(svg);rel.appendChild(inner);wrap.appendChild(rel);c.appendChild(wrap);
+
+  // Stats
+  var grid=document.createElement('div');grid.style.cssText='display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px';
+  [['Speed',liveSpeed.toFixed(1)+' km/h','#FF6B35'],['Incline',liveIncline.toFixed(1)+' %','#818cf8'],
+   ['Pace',fp(s2p(liveSpeed))+' /km','#4ade80'],['Distance',totalDist.toFixed(2)+' km','#facc15'],
+   ['Total',fmt(totalElapsed),'#fff'],['Segment',fmt(segElapsed),'#666']
+  ].forEach(function(x){
+    var d=document.createElement('div');d.style.cssText='background:#1c1c1e;border-radius:12px;padding:9px 12px';
+    d.innerHTML='<div style="color:#444;font-size:9px;text-transform:uppercase;letter-spacing:1px;margin-bottom:2px">'+x[0]+'</div><div style="color:'+x[2]+';font-size:17px;font-weight:700">'+x[1]+'</div>';
+    grid.appendChild(d);
+  });
+  c.appendChild(grid);
+
+  // Manual override
+  var ov=card('');
+  ov.innerHTML='<div style="color:#444;font-size:10px;text-transform:uppercase;letter-spacing:1px;margin-bottom:8px">Manual Override</div>';
+  var orow=document.createElement('div');orow.style.cssText='display:flex;gap:8px';
+  [['SPEED','#FF6B35',function(d){liveSpeed=Math.max(0.5,Math.min(22,+(liveSpeed+d).toFixed(1)));sendQZ(liveSpeed,liveIncline)}],
+   ['INCLINE','#818cf8',function(d){liveIncline=Math.max(0,Math.min(15,+(liveIncline+d).toFixed(1)));sendQZ(liveSpeed,liveIncline)}]
+  ].forEach(function(ctrl){
+    var div=document.createElement('div');div.style.cssText='flex:1';
+    div.innerHTML='<div style="color:'+ctrl[1]+';font-size:10px;margin-bottom:5px;font-weight:700">'+ctrl[0]+'</div>';
+    var brow=document.createElement('div');brow.style.cssText='display:flex;gap:4px';
+    [-1,-0.5,0.5,1].forEach(function(d){
+      var b=document.createElement('button');b.textContent=(d>0?'+':'')+d;
+      b.style.cssText='flex:1;padding:7px 0;background:#2c2c2e;border:none;border-radius:8px;color:#fff;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit';
+      b.onclick=function(){ctrl[2](d);var c2=document.getElementById('content');if(c2)renderRun(c2)};
+      brow.appendChild(b);
+    });
+    div.appendChild(brow);orow.appendChild(div);
+  });
+  ov.appendChild(orow);c.appendChild(ov);
+
+  // Next segment
+  if(segs[segIdx+1]){
+    var nx=card('display:flex;align-items:center;gap:8px');
+    nx.innerHTML='<span style="color:#444;font-size:10px;text-transform:uppercase;letter-spacing:1px">NEXT</span><span style="color:#fff;font-weight:600;font-size:13px">'+segs[segIdx+1].name+'</span><span style="color:#888;font-size:11px;margin-left:auto">'+segs[segIdx+1].speed+' km/h · '+segs[segIdx+1].incline+'%</span>';
+    c.appendChild(nx);
+  }
+
+  // Controls
+  var cr=document.createElement('div');cr.style.cssText='display:flex;gap:8px';
+  cr.appendChild(btn(paused?'▶ Resume':'⏸ Pause',function(){
+    paused=!paused;if(running&&!paused)startTimer();
+    var c2=document.getElementById('content');if(c2)renderRun(c2);
+  },'flex:2;padding:14px;background:'+(paused?'linear-gradient(135deg,#FF6B35,#ff9a00)':'#222')+';border-radius:14px;color:#fff;font-size:15px'));
+  cr.appendChild(btn('⏭',function(){
+    if(segIdx+1<segs.length){segIdx++;segElapsed=0;liveSpeed=segs[segIdx].speed;liveIncline=segs[segIdx].incline;sendQZ(liveSpeed,liveIncline);var c2=document.getElementById('content');if(c2)renderRun(c2);}
+  },'flex:1;padding:14px;background:#1c1c1e;border:1px solid #2c2c2e;border-radius:14px;color:#fff;font-size:14px'));
+  cr.appendChild(btn('⏹',function(){
+    running=false;paused=false;clearInterval(timer);sendQZ(0,0);render();
+  },'flex:1;padding:14px;background:#1c1c1e;border:1px solid #2c2c2e;border-radius:14px;color:#f87171;font-size:14px'));
+  c.appendChild(cr);
+}
+
+function renderSaved(c){
+  c.innerHTML='<div style="color:#555;font-size:12px;margin-bottom:12px;font-weight:600;text-transform:uppercase;letter-spacing:1px">Saved Workouts</div>';
+  if(!saved.length){c.innerHTML+='<div style="color:#444;font-size:14px;text-align:center;margin-top:60px;line-height:2">No saved workouts yet.<br>Build one and tap 💾.</div>';return;}
+  saved.forEach(function(w,wi){
+    var d=card('');
+    d.innerHTML='<div style="font-weight:700;color:#fff;font-size:15px;margin-bottom:2px">'+w.name+'</div><div style="color:#555;font-size:12px;margin-bottom:10px">'+w.segs.length+' segments · '+fmt(w.segs.reduce(function(a,s){return a+dur(s)},0))+'</div>';
+    var row=document.createElement('div');row.style.cssText='display:flex;gap:8px';
+    row.appendChild(btn('Load',function(){segs=w.segs.map(function(s){return Object.assign({},s,{id:Math.random()})});wName=w.name;tab='build';render();},'flex:1;padding:9px;background:#2c2c2e;border-radius:10px;color:#fff;font-size:12px'));
+    row.appendChild(btn('▶ Start',function(){segs=w.segs.map(function(s){return Object.assign({},s,{id:Math.random()})});wName=w.name;startWorkout();},'flex:2;padding:9px;background:linear-gradient(135deg,#FF6B35,#ff9a00);border-radius:10px;color:#fff;font-size:12px'));
+    row.appendChild(btn('🗑',function(){saved.splice(wi,1);try{localStorage.setItem('tc',JSON.stringify(saved))}catch(e){}render();},'padding:9px 12px;background:#2c2c2e;border-radius:10px;color:#f87171;font-size:12px'));
+    d.appendChild(row);c.appendChild(d);
+  });
+}
+
+function renderSetup(c){
+  c.innerHTML='<div style="color:#fff;font-weight:700;font-size:16px;margin-bottom:14px">QZ Connection</div>';
+  var d=card('');
+  d.innerHTML='<div style="color:#555;font-size:10px;text-transform:uppercase;letter-spacing:1px;margin-bottom:10px">Samsung S21 IP + QZ Port</div>';
+  var row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-bottom:10px';
+  var ipInp=document.createElement('input');ipInp.value=qzIP;ipInp.placeholder='192.168.1.100';
+  ipInp.style.cssText='flex:2;background:#2c2c2e;border:1px solid #333;border-radius:10px;padding:9px 10px;color:#fff;font-size:14px';
+  ipInp.oninput=function(){qzIP=this.value};
+  var portInp=document.createElement('input');portInp.value=qzPort;
+  portInp.style.cssText='flex:1;background:#2c2c2e;border:1px solid #333;border-radius:10px;padding:9px 10px;color:#fff;font-size:14px';
+  portInp.oninput=function(){qzPort=this.value};
+  row.appendChild(ipInp);row.appendChild(portInp);d.appendChild(row);
+  d.appendChild(btn(qzStatus==='online'?'✓ Connected':qzStatus==='connecting'?'⏳ Connecting…':'Connect to QZ',function(){
+    if(ws)ws.close();qzStatus='connecting';updateQZIndicator();
+    try{
+      ws=new WebSocket('ws://'+qzIP+':'+qzPort);
+      ws.onopen=function(){qzStatus='online';updateQZIndicator();render();};
+      ws.onclose=function(){qzStatus='offline';updateQZIndicator();render();};
+      ws.onerror=function(){qzStatus='offline';updateQZIndicator();render();};
+    }catch(e){qzStatus='offline';updateQZIndicator();render();}
+  },'width:100%;padding:12px;background:'+(qzStatus==='online'?'#4ade80':'linear-gradient(135deg,#FF6B35,#ff9a00)')+';border-radius:12px;color:'+(qzStatus==='online'?'#000':'#fff')+';font-size:14px;margin-bottom:8px'));
+  d.appendChild(btn('🧪 Test: Send 5 km/h',function(){sendQZ(5,0);},'width:100%;padding:10px;background:#2c2c2e;border:1px solid #333;border-radius:12px;color:#4ade80;font-size:13px'));
+  c.appendChild(d);
+
+  var guide=card('');
+  guide.innerHTML='<div style="color:#818cf8;font-weight:700;font-size:14px;margin-bottom:10px">QZ Setup on Samsung S21</div>';
+  ['Install QZ (qdomyos-zwift) from Play Store on your S21',
+   'Open QZ → Settings → Experimental Features → Template Settings → set QZWS Port: 3000',
+   'Connect QZ to your inSPORTline ZenRun 80 via Bluetooth',
+   'Find your S21 IP: Settings → About Phone → Status → IP Address',
+   'Enter IP and port above, then tap Connect',
+   'Tap 🧪 Test to verify treadmill responds'
+  ].forEach(function(t,i){
+    guide.innerHTML+='<div style="display:flex;gap:10px;margin-bottom:8px;align-items:flex-start"><div style="width:20px;height:20px;border-radius:50%;background:#818cf8;display:flex;align-items:center;justify-content:center;color:#000;font-size:10px;font-weight:800;flex-shrink:0;margin-top:2px">'+(i+1)+'</div><div style="color:#888;font-size:12px;line-height:1.5">'+t+'</div></div>';
+  });
+  c.appendChild(guide);
+}
+
+function openEdit(i){
+  editIdx=i;editSeg=Object.assign({},segs[i]);
+  var modal=document.createElement('div');modal.id='modal';
+  modal.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,0.88);display:flex;align-items:flex-end;justify-content:center;z-index:100';
+  modal.onclick=function(e){if(e.target===modal)closeEdit()};
+  var box=document.createElement('div');
+  box.style.cssText='background:#1c1c1e;border-radius:24px 24px 0 0;padding:16px 20px 44px;width:100%;max-width:430px;max-height:88vh;overflow-y:auto';
+  box.onclick=function(e){e.stopPropagation()};
+  box.innerHTML='<div style="width:36px;height:4px;background:#333;border-radius:4px;margin:0 auto 14px"></div><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px"><span style="color:#fff;font-weight:800;font-size:17px">Edit Segment</span></div>';
+
+  function field(label,key,type,min,max,step){
+    var d=document.createElement('div');d.style.cssText='margin-bottom:12px';
+    d.innerHTML='<div style="color:#666;font-size:11px;margin-bottom:5px;text-transform:uppercase;letter-spacing:0.5px">'+label+'</div>';
+    var inp=document.createElement('input');inp.type=type||'text';inp.value=editSeg[key];
+    if(min!==undefined)inp.min=min;if(max!==undefined)inp.max=max;if(step)inp.step=step;
+    inp.style.cssText='width:100%;background:#2c2c2e;border:1px solid #333;border-radius:11px;padding:9px 12px;color:#fff;font-size:15px;box-sizing:border-box;text-align:'+(type==='number'?'center':'left');
+    inp.oninput=function(){editSeg[key]=type==='number'?+this.value:this.value};
+    d.appendChild(inp);return d;
+  }
+
+  box.appendChild(field('Name','name'));
+
+  // Duration type
+  var trow=document.createElement('div');trow.style.cssText='display:flex;gap:8px;margin-bottom:12px';
+  [['⏱ Time','time'],['📏 Distance','distance']].forEach(function(x){
+    var b=document.createElement('button');b.textContent=x[0];
+    b.style.cssText='flex:1;padding:10px;background:'+(editSeg.durType===x[1]?'#FF6B35':'#2c2c2e')+';border:none;border-radius:11px;color:#fff;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit';
+    b.onclick=function(){editSeg.durType=x[1];closeEdit();openEdit(editIdx)};trow.appendChild(b);
+  });
+  box.appendChild(trow);
+
+  if(editSeg.durType==='time'){
+    var dr=document.createElement('div');dr.style.cssText='display:flex;gap:8px;margin-bottom:12px';
+    dr.appendChild(field('Minutes','durMin','number',0));dr.appendChild(field('Seconds','durSec','number',0,59));box.appendChild(dr);
+  } else {
+    var dr=document.createElement('div');dr.style.cssText='display:flex;gap:8px;margin-bottom:12px';
+    dr.appendChild(field('Kilometers','distKm','number',0,null,0.1));dr.appendChild(field('Meters','distM','number',0,999,50));box.appendChild(dr);
+  }
+
+  box.appendChild(field('Speed (km/h)','speed','number',0.5,22,0.1));
+  box.appendChild(field('Incline (%)','incline','number',0,15,0.5));
+
+  var done=btn('Done ✓',function(){
+    segs[editIdx]=Object.assign({},editSeg,{id:segs[editIdx].id});closeEdit();render();
+  },'width:100%;padding:14px;background:linear-gradient(135deg,#FF6B35,#ff9a00);border-radius:14px;color:#fff;font-size:16px;margin-top:8px');
+  box.appendChild(done);
+  modal.appendChild(box);document.body.appendChild(modal);
+}
+
+function closeEdit(){var m=document.getElementById('modal');if(m)m.remove();editIdx=null;editSeg=null;}
+
+render();
+</script>
+</body>
+</html>
